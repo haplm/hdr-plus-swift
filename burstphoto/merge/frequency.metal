@@ -321,6 +321,71 @@ kernel void calculate_rms_rgba(texture2d<float, access::read> ref_texture [[text
 }
 
 
+/**
+ Estimates per-tile high-frequency sensor noise standard deviation using Immerkaer's
+ unbiased 3x3 Laplacian operator [1 -2 1; -2 4 -2; 1 -2 1] on each Bayer color plane.
+ Outputs a single scalar sigma estimate per tile (0.0 for padded/clipped tiles).
+ */
+kernel void estimate_tile_noise_immerkaer(texture2d<float, access::read> ref_texture [[texture(0)]],
+                                          texture2d<float, access::write> tile_noise_out [[texture(1)]],
+                                          constant int& tile_size [[buffer(0)]],
+                                          constant float& white_level [[buffer(1)]],
+                                          uint2 gid [[thread_position_in_grid]]) {
+    int const x0 = gid.x * tile_size;
+    int const y0 = gid.y * tile_size;
+    int const w = int(ref_texture.get_width());
+    int const h = int(ref_texture.get_height());
+
+    if (x0 + tile_size >= w || y0 + tile_size >= h) {
+        tile_noise_out.write(0.0f, gid);
+        return;
+    }
+
+    float4 sum_abs_lap = float4(0.0f);
+    float4 sum_val = float4(0.0f);
+    int count = 0;
+
+    for (int dy = 1; dy < tile_size - 1; dy++) {
+        for (int dx = 1; dx < tile_size - 1; dx++) {
+            int x = x0 + dx;
+            int y = y0 + dy;
+            float4 tl = ref_texture.read(uint2(x - 1, y - 1));
+            float4 tc = ref_texture.read(uint2(x,     y - 1));
+            float4 tr = ref_texture.read(uint2(x + 1, y - 1));
+            float4 ml = ref_texture.read(uint2(x - 1, y    ));
+            float4 mc = ref_texture.read(uint2(x,     y    ));
+            float4 mr = ref_texture.read(uint2(x + 1, y    ));
+            float4 bl = ref_texture.read(uint2(x - 1, y + 1));
+            float4 bc = ref_texture.read(uint2(x,     y + 1));
+            float4 br = ref_texture.read(uint2(x + 1, y + 1));
+
+            float4 lap = (tl + tr + bl + br) - 2.0f * (tc + ml + mr + bc) + 4.0f * mc;
+            sum_abs_lap += abs(lap);
+            sum_val += mc;
+            count += 1;
+        }
+    }
+
+    if (count == 0) {
+        tile_noise_out.write(0.0f, gid);
+        return;
+    }
+
+    float4 mean_val = sum_val / float(count);
+    float avg_luma = 0.25f * (mean_val.x + mean_val.y + mean_val.z + mean_val.w);
+    // Ignore zero-padded borders and heavily clipped highlight tiles
+    if (avg_luma <= 1.0f || (white_level > 0.0f && avg_luma > 0.90f * white_level)) {
+        tile_noise_out.write(0.0f, gid);
+        return;
+    }
+
+    // Immerkaer constant: sqrt(pi / 2) / 6 = 0.2088856895
+    float4 sigma4 = 0.2088856895f * (sum_abs_lap / float(count));
+    float sigma = 0.25f * (sigma4.x + sigma4.y + sigma4.z + sigma4.w);
+    tile_noise_out.write(sigma, gid);
+}
+
+
 kernel void deconvolute_frequency_domain(texture2d<float, access::read_write> final_texture_ft [[texture(0)]],
                                          texture2d<float, access::read> total_mismatch_texture [[texture(1)]],
                                          constant int& tile_size [[buffer(0)]],

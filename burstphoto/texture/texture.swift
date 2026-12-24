@@ -518,7 +518,7 @@ func find_hotpixels(_ textures: [MTLTexture], _ hotpixel_weight_texture: MTLText
         
         // Calculate mean black level for each color channel
         var black_levels_mean = Array(repeating: Float32(0), count: mosaic_pattern_width*mosaic_pattern_width)
-        if black_level[0][0] != 1 {
+        if black_level[0][0] != -1 {
             for channel_idx in 0..<mosaic_pattern_width*mosaic_pattern_width {
                 for img_idx in 0..<textures.count {
                     black_levels_mean[channel_idx] += Float32(black_level[img_idx][channel_idx])

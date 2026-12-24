@@ -103,6 +103,53 @@ func convert_raws_to_dngs(_ in_urls: [URL], _ dng_converter_path: String, _ tmp_
     return out_urls
 }
 
+/// Converts proprietary camera RAW files (.ARW, .NEF, .CR2, ...) directly to DNG using built-in LibRaw + Adobe DNG SDK.
+func convert_raws_to_dngs_libraw(_ in_urls: [URL], _ tmp_dir: String, _ texture_cache: NSCache<NSString, ImageCacheWrapper>, override_cache: Bool = false) throws -> [URL] {
+    let compute_group = DispatchGroup()
+    let compute_queue = DispatchQueue.global(qos: .userInitiated)
+    let lock = NSLock()
+    var failed = false
+    let maxConcurrent = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+    let semaphore = DispatchSemaphore(value: maxConcurrent)
+
+    for url in in_urls {
+        let out_path = tmp_dir + url.deletingPathExtension().lastPathComponent + ".dng"
+        let dng_exists = FileManager.default.fileExists(atPath: out_path)
+        let in_memory_cache = texture_cache.object(forKey: NSString(string: URL(fileURLWithPath: out_path).absoluteString)) != nil
+
+        if !override_cache && (dng_exists || in_memory_cache) {
+            continue
+        }
+
+        compute_queue.async(group: compute_group) {
+            semaphore.wait()
+            defer { semaphore.signal() }
+            let rc = convert_raw_to_dng_libraw(url.path, out_path)
+            if rc != 0 {
+                lock.lock()
+                failed = true
+                lock.unlock()
+            }
+        }
+    }
+
+    compute_group.wait()
+
+    if failed {
+        throw AlignmentError.conversion_failed
+    }
+
+    var out_urls: [URL] = []
+    for url in in_urls {
+        let out_path = tmp_dir + url.deletingPathExtension().lastPathComponent + ".dng"
+        if !FileManager.default.fileExists(atPath: out_path) {
+            throw AlignmentError.conversion_failed
+        }
+        out_urls.append(URL(fileURLWithPath: out_path))
+    }
+    return out_urls
+}
+
 
 func image_url_to_texture(_ url: URL, _ device: MTLDevice) throws -> (MTLTexture, Int, Int, [Int], Int, Double, [Double]) {
     

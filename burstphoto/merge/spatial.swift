@@ -12,7 +12,7 @@ let compute_merge_weight_state  = create_pipeline(with_function_name: "compute_m
 /// Convenience function for the spatial merging approach
 ///
 /// Supports non-Bayer raw files
-func align_merge_spatial_domain(progress: ProcessingProgress, ref_idx: Int, mosaic_pattern_width: Int, search_distance: Int, tile_size: Int, noise_reduction: Double, uniform_exposure: Bool, exposure_bias: [Int], black_level: [[Int]], color_factors: [[Double]], textures: [MTLTexture], hotpixel_weight_texture: MTLTexture, final_texture: MTLTexture) throws {
+func align_merge_spatial_domain(progress: ProcessingProgress, ref_idx: Int, mosaic_pattern_width: Int, search_distance: Int, tile_size: Int, noise_reduction: Double, uniform_exposure: Bool, exposure_bias: [Int], black_level: [[Int]], color_factors: [[Double]], textures: [MTLTexture], hotpixel_weight_texture: MTLTexture, final_texture: MTLTexture, derotate_handheld: Bool = false, max_rotation_deg: inout Double) throws {
     print("Merging in the spatial domain...")
     
     let kernel_size = Int(16) // kernel size of binomial filtering used for blurring the image
@@ -75,9 +75,26 @@ func align_merge_spatial_domain(progress: ProcessingProgress, ref_idx: Int, mosa
         }
             
         // prepare comparison texture by correcting hot pixels, equalizing exposure and extending the texture
-        let comp_texture = prepare_texture(textures[comp_idx], hotpixel_weight_texture, pad_align_x, pad_align_x, pad_align_y, pad_align_y, (exposure_bias[ref_idx]-exposure_bias[comp_idx]), black_level[comp_idx], mosaic_pattern_width)
+        var comp_texture = prepare_texture(textures[comp_idx], hotpixel_weight_texture, pad_align_x, pad_align_x, pad_align_y, pad_align_y, (exposure_bias[ref_idx]-exposure_bias[comp_idx]), black_level[comp_idx], mosaic_pattern_width)
          
         black_level_mean = Double(black_level[comp_idx].reduce(0, +)) / Double(black_level[comp_idx].count)
+
+        // Optional Bayer-safe 8-DOF projective homography pre-alignment
+        if derotate_handheld && mosaic_pattern_width == 2 {
+            let H = estimate_homography_8dof(
+                ref_pyramid: ref_pyramid,
+                comp_texture: comp_texture,
+                downscale_factor_array: downscale_factor_array,
+                black_level_mean: black_level_mean,
+                color_factors3: color_factors[comp_idx]
+            )
+            if !H.isNearlyIdentity {
+                let rot = H.approxRotationDegrees
+                print(String(format: "  Frame #%02d: 8-DOF homography pre-align (roll %.2f°)", comp_idx + 1, rot))
+                comp_texture = warp_bayer_with_homography(comp_texture, homography: H)
+                max_rotation_deg = max(max_rotation_deg, abs(rot))
+            }
+        }
         
         // align comparison texture
         let aligned_texture = crop_texture(

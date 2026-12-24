@@ -11,6 +11,7 @@ let calculate_abs_diff_rgba_state           = create_pipeline(with_function_name
 let calculate_highlights_norm_rgba_state    = create_pipeline(with_function_name: "calculate_highlights_norm_rgba",  and_label: "Calculate Highlights Norm RGBA")
 let calculate_mismatch_rgba_state           = create_pipeline(with_function_name: "calculate_mismatch_rgba",         and_label: "Calculate Mismatch RGBA")
 let calculate_rms_rgba_state                = create_pipeline(with_function_name: "calculate_rms_rgba",              and_label: "Calculate RMS RGBA")
+let estimate_tile_noise_immerkaer_state     = create_pipeline(with_function_name: "estimate_tile_noise_immerkaer",   and_label: "Estimate Tile Noise (Immerkaer)")
 let deconvolute_frequency_domain_state      = create_pipeline(with_function_name: "deconvolute_frequency_domain",    and_label: "Deconvolute Frequency Domain")
 let normalize_mismatch_state                = create_pipeline(with_function_name: "normalize_mismatch",              and_label: "Normalize Mismatch")
 let reduce_artifacts_tile_border_state      = create_pipeline(with_function_name: "reduce_artifacts_tile_border",    and_label: "Reduce Artifacts at Tile Borders")
@@ -27,7 +28,7 @@ let forward_fft_state   = create_pipeline(with_function_name: "forward_fft",    
 /// The shift is equal to to the tile size used in the merging process, which later translates into tile\_size\_merge/2 when each color channel is processed independently.
 ///
 /// Currently only supports Bayer raw files
-func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mosaic_pattern_width: Int, search_distance: Int, tile_size: Int, noise_reduction: Double, uniform_exposure: Bool, exposure_bias: [Int], white_level: Int, black_level: [[Int]], color_factors: [[Double]], textures: [MTLTexture], hotpixel_weight_texture: MTLTexture, final_texture: MTLTexture) throws {
+func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mosaic_pattern_width: Int, search_distance: Int, tile_size: Int, noise_reduction: Double, uniform_exposure: Bool, exposure_bias: [Int], white_level: Int, black_level: [[Int]], color_factors: [[Double]], textures: [MTLTexture], hotpixel_weight_texture: MTLTexture, final_texture: MTLTexture, derotate_handheld: Bool = false, max_rotation_deg: inout Double) throws {
     print("Merging in the frequency domain...")
     
     // The tile size for merging in frequency domain is set to 8x8 for all tile sizes used for alignment. The smaller tile size leads to a reduction of artifacts at specular highlights at the expense of a slightly reduced suppression of low-frequency noise in the shadows. The fixed value of 8 is supported by the highly-optimized fast Fourier transform. A slow, but easier to understand discrete Fourier transform is also provided for values larger than 8.
@@ -51,7 +52,8 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
     let robustness_norm = exposure_corr1/exposure_corr2*pow(2.0, (-robustness_rev + 7.5))
     
     // derive estimate of read noise with the idea that read noise increases approx. by a factor of three (stronger than increase in shot noise) per iso level to increase noise reduction in darker regions relative to bright regions
-    let read_noise = pow(pow(2.0, (-robustness_rev + 10.0)), 1.6)
+    var read_noise = pow(pow(2.0, (-robustness_rev + 10.0)), 1.6)
+    var noise_calibrated = false
     
     // derive a maximum value for the motion norm with the idea that denoising can be stronger in static regions with good alignment compared to regions with motion
     // factors from Google paper: daylight = 1, night = 6, darker night = 14, extreme low-light = 25. We use a continuous value derived from the robustness value to cover a similar range as proposed in the paper
@@ -105,6 +107,10 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
                                    n_pos_1d: 0,
                                    n_pos_2d: 0)
     
+    // Cache estimated 8-DOF homographies from pass 1 so passes 2..4 reuse them consistently
+    var cached_homographies = [Homography3x3](repeating: .identity, count: textures.count)
+    var homographies_computed = [Bool](repeating: false, count: textures.count)
+
     for i in 1...4 {
         let t0 = DispatchTime.now().uptimeNanoseconds
         // set shift values
@@ -131,6 +137,25 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
               
         // estimate noise level of tiles
         let rms_texture = calculate_rms_rgba(ref_texture_rgba, tile_info_merge)
+
+        // Auto-calibrate Wiener noise floor to the actual measured sensor noise variance (critical for high-ISO RAWs!)
+        if !noise_calibrated {
+            let measured_sigma = estimate_sensor_noise_sd(ref_texture_rgba, tile_info_merge, white_level: white_level)
+            if measured_sigma > 0.5 {
+                // Parseval factor for 2D raised-cosine windowed DFT of (Ref - Aligned):
+                // E[|DFT(R - A)|^2] = 2 * (9/64) * M^2 * sigma^2 = 0.28125 * M^2 * sigma^2.
+                // Slider is centered at nr = 13 (1.0x calibrated shrinkage); +/- 2 steps scales by 2x.
+                let slider_mult = pow(2.0, (noise_reduction - 13.0) / 2.0)
+                let calibrated_noise_floor = (3.5 * 0.28125 * measured_sigma * measured_sigma * slider_mult) / max(0.05, robustness_norm)
+                if calibrated_noise_floor > read_noise {
+                    print(String(format: "Auto noise calibration: measured sensor noise σ=%.1f ADU (raising Wiener noise floor from %.1f to %.1f)", measured_sigma, read_noise, calibrated_noise_floor))
+                    read_noise = calibrated_noise_floor
+                } else {
+                    print(String(format: "Auto noise calibration: measured sensor noise σ=%.1f ADU", measured_sigma))
+                }
+            }
+            noise_calibrated = true
+        }
         
         // generate texture to accumulate the total mismatch
         let total_mismatch_texture = texture_like(rms_texture)
@@ -149,9 +174,32 @@ func align_merge_frequency_domain(progress: ProcessingProgress, ref_idx: Int, mo
             }
             
             // prepare comparison texture by correcting hot pixels, equalizing exposure and extending the texture
-            let comp_texture = prepare_texture(textures[comp_idx], hotpixel_weight_texture, pad_left, pad_right, pad_top, pad_bottom, (exposure_bias[ref_idx]-exposure_bias[comp_idx]), black_level[comp_idx], mosaic_pattern_width)
+            var comp_texture = prepare_texture(textures[comp_idx], hotpixel_weight_texture, pad_left, pad_right, pad_top, pad_bottom, (exposure_bias[ref_idx]-exposure_bias[comp_idx]), black_level[comp_idx], mosaic_pattern_width)
             
             black_level_mean = Double(black_level[comp_idx].reduce(0, +)) / Double(black_level[comp_idx].count)
+
+            // Optional Bayer-safe 8-DOF projective homography pre-alignment (handles roll + pitch/yaw perspective!)
+            if derotate_handheld && mosaic_pattern_width == 2 {
+                if !homographies_computed[comp_idx] {
+                    let H = estimate_homography_8dof(
+                        ref_pyramid: ref_pyramid,
+                        comp_texture: comp_texture,
+                        downscale_factor_array: downscale_factor_array,
+                        black_level_mean: black_level_mean,
+                        color_factors3: color_factors[comp_idx]
+                    )
+                    cached_homographies[comp_idx] = H
+                    homographies_computed[comp_idx] = true
+                    if !H.isNearlyIdentity {
+                        let rot = H.approxRotationDegrees
+                        print(String(format: "  Frame #%02d: 8-DOF homography pre-align (roll %.2f°, persp %.4f/%.4f)", comp_idx + 1, rot, H.m[6], H.m[7]))
+                        max_rotation_deg = max(max_rotation_deg, abs(rot))
+                    }
+                }
+                if !cached_homographies[comp_idx].isNearlyIdentity {
+                    comp_texture = warp_bayer_with_homography(comp_texture, homography: cached_homographies[comp_idx])
+                }
+            }
             
             // align comparison texture
             let aligned_texture_rgba = convert_to_rgba(
@@ -324,6 +372,45 @@ func calculate_rms_rgba(_ in_texture: MTLTexture, _ tile_info: TileInfo) -> MTLT
     command_buffer.commit()
     
     return rms_texture
+}
+
+
+/// Measures the true high-frequency sensor noise standard deviation (in raw ADU) of the reference
+/// frame using the 20th percentile of per-tile Immerkaer Laplacian estimates.
+func estimate_sensor_noise_sd(_ ref_rgba: MTLTexture, _ tile_info: TileInfo, white_level: Int) -> Double {
+    let w = tile_info.n_tiles_x
+    let h = tile_info.n_tiles_y
+    guard w > 0 && h > 0 else { return 0.0 }
+
+    let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: w, height: h, mipmapped: false)
+    desc.usage = [.shaderRead, .shaderWrite]
+    desc.storageMode = .shared
+    let tile_noise_tex = device.makeTexture(descriptor: desc)!
+    tile_noise_tex.label = "Immerkaer Tile Noise"
+
+    let cmd = command_queue.makeCommandBuffer()!
+    cmd.label = "Estimate Sensor Noise"
+    let enc = cmd.makeComputeCommandEncoder()!
+    enc.setComputePipelineState(estimate_tile_noise_immerkaer_state)
+    let grid = MTLSize(width: w, height: h, depth: 1)
+    let tpg = get_threads_per_thread_group(estimate_tile_noise_immerkaer_state, grid)
+    enc.setTexture(ref_rgba, index: 0)
+    enc.setTexture(tile_noise_tex, index: 1)
+    enc.setBytes([Int32(tile_info.tile_size_merge)], length: MemoryLayout<Int32>.stride, index: 0)
+    enc.setBytes([Float32(white_level > 0 ? white_level : 0)], length: MemoryLayout<Float32>.stride, index: 1)
+    enc.dispatchThreads(grid, threadsPerThreadgroup: tpg)
+    enc.endEncoding()
+    cmd.commit()
+    cmd.waitUntilCompleted()
+
+    var values = [Float32](repeating: 0.0, count: w * h)
+    tile_noise_tex.getBytes(&values, bytesPerRow: w * MemoryLayout<Float32>.stride, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+
+    let valid = values.filter { $0 > 0.5 && $0.isFinite }.sorted()
+    guard !valid.isEmpty else { return 0.0 }
+    // 20th percentile captures smooth/low-texture regions -> pure sensor noise floor without edge inflation
+    let idx = min(valid.count - 1, Int(Double(valid.count) * 0.20))
+    return Double(valid[idx])
 }
 
 
